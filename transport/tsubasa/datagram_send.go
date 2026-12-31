@@ -70,13 +70,17 @@ func (e *datagramEncoder) encode(last uint64, count int, share, reads float64) [
 	}
 	code := sourcePattern(count, int(last-e.first)+1, share, reads) | e.seed&seedMask
 	e.seed++
-	b := be.AppendUint16(be.AppendUint16([]byte{frameRepair}, uint16(last)), code)
-	product, _ := fecTables()
-	selectSources(uint16(last), code, func(back uint64, scale byte) {
-		data := e.get(last - back).body
-		b = extendSymbol(b, repairHeaderSize+symbolLengthSize+len(data))
-		addSymbol(b[repairHeaderSize:], data, &product[scale])
-	})
+	var row [maxFECGroup]byte
+	selected := chooseSources(uint16(last), code, row[:])
+	width := 0
+	for i := range selected.scales {
+		width = max(width, len(e.slot(last-selected.back(i)).body))
+	}
+	b := make([]byte, 1, repairHeaderSize+symbolLengthSize+sourceCapacity(width))
+	b[0] = frameRepair
+	b = be.AppendUint16(be.AppendUint16(b, uint16(last)), code)
+	b = b[:repairHeaderSize+symbolLengthSize+width]
+	e.combine(b[repairHeaderSize:], last, selected)
 	return b
 }
 

@@ -84,6 +84,50 @@ func TestStripeRepair(t *testing.T) {
 			t.Fatal("stale report reopened a stripe")
 		}
 	}
+
+	s := newSession(&wire{caps: capShort}, Config{MTU: DefaultMTU}, nil, nil)
+	m := s.newMux(1)
+	l := measuredLane(0, s.epoch, 40*time.Millisecond, 2e6)
+	m.lanes[0], m.main = l, l
+	g := &outputStripe{on: l, first: 1, last: maxStripeSize, whole: true, closed: true, poke: 3}
+	m.tx.number = g.last
+	g.longest = 1201
+	for i := 0; i < maxStripeSize; i++ {
+		g.sources = append(g.sources, bytes.Repeat([]byte{byte(i)}, g.longest))
+	}
+
+	// One stripe can finish a batch and start another while the other
+	// still has unsent symbols in its first batch.
+	a, b := *g, *g
+	a.poke, b.poke = repairBatchSize, repairBatchSize
+	b.parity = repairBatchStep
+	for i := 0; i < repairBatchSize; i++ {
+		for _, stripe := range []*outputStripe{&a, &b} {
+			seed := repairSeed(0, stripe.parity)
+			p, ok := parseStreamPacket(m.repairPacket(nil, stripe, l, false))
+			if !ok || p.parity == nil || p.parity.seed != seed ||
+				!bytes.Equal(p.parity.data, referenceEncodeRepair(stripe.sources, seed, false)) {
+				t.Fatal("incorrect interleaved repair", i, seed)
+			}
+		}
+	}
+
+	// Two probe timeouts can change the symbol size between consecutive
+	// repairs. Only packets actually sent consume a repair number.
+	m.repairPacket(nil, g, l, false)
+	if len(g.ready) == 0 || g.parity != 1 || g.poke != 2 || len(g.flying) != 1 {
+		t.Fatal("incorrect accounting for prepared repairs")
+	}
+	m.tx.backoff = 2
+	if !m.wantsRepair(g) || g.whole || g.ready != nil {
+		t.Fatal("retained whole-packet repairs after switching to halves")
+	}
+	p, ok := parseStreamPacket(m.repairPacket(nil, g, l, false))
+	seed := repairSeed(0, 1)
+	if !ok || p.parity == nil || p.parity.whole || p.parity.seed != seed ||
+		!bytes.Equal(p.parity.data, referenceEncodeRepair(halves(g.sources), seed, false)) {
+		t.Fatal("invalid first repair after switching to halves")
+	}
 }
 
 func TestRepairAtWindowLimit(t *testing.T) {
